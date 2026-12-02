@@ -221,6 +221,7 @@ def evaluate_validation(session, input_name, output_name, stats, pairs: list[dic
     totals = {v: np.zeros(4, dtype=np.int64) for v in VARIANTS}
     chip_f1 = {v: [] for v in VARIANTS}
     agreement = {v: [] for v in VARIANTS if v != "baseline"}
+    ignored_chips = []
     for index, pair in enumerate(pairs, 1):
         image = read_s1(cache / pair["s1"])
         with rasterio.open(cache / pair["label"]) as source:
@@ -228,7 +229,12 @@ def evaluate_validation(session, input_name, output_name, stats, pairs: list[dic
         valid = np.isfinite(image).all(axis=0)
         scored = valid & np.isin(labels, [0, 1])
         if scored.sum() < 1000:
-            raise RuntimeError(f"Too few valid label pixels: {pair['s1']}")
+            ignored_chips.append({
+                "chip": pair["s1"],
+                "valid_label_pixels": int(scored.sum()),
+                "reason": "Official validation chip contains no usable hand-labelled pixels after no-data masking.",
+            })
+            continue
         truth = labels[scored] == 1
         variants = normalization_variants(image, valid, stats)
         baseline_prediction = None
@@ -249,7 +255,15 @@ def evaluate_validation(session, input_name, output_name, stats, pairs: list[dic
         if index % 10 == 0 or index == len(pairs):
             print(f"Validation {index}/{len(pairs)}", flush=True)
 
-    report = {"chip_count": len(pairs), "results": {}}
+    if not any(chip_f1.values()):
+        raise RuntimeError("No labelled validation chips remained after excluding no-data-only chips.")
+    report = {
+        "chip_count_in_official_validation_split": len(pairs),
+        "evaluated_chip_count": len(next(iter(chip_f1.values()))),
+        "ignored_no_data_chip_count": len(ignored_chips),
+        "ignored_chips": ignored_chips,
+        "results": {},
+    }
     for variant in VARIANTS:
         tp, fp, fn, tn = [int(x) for x in totals[variant]]
         macro = chip_f1[variant]
