@@ -1,0 +1,83 @@
+name: STAR.VISION normalization sensitivity
+
+on:
+  push:
+    branches:
+      - starvision-water-intelligence
+    paths:
+      - 'starvision-normalization-sensitivity/**'
+      - '.github/workflows/starvision-normalization-sensitivity.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: starvision-normalization-sensitivity
+  cancel-in-progress: false
+
+jobs:
+  validation-and-pune-sensitivity:
+    name: Labelled validation and Pune RTC normalization comparison
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      NUMEXPR_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download validated ONNX model
+        uses: actions/download-artifact@v4
+        with:
+          name: starvision-complete-real-satellite-results
+          path: model_bundle
+          run-id: 46850470307
+
+      - name: Place model
+        run: |
+          mkdir -p starvision-normalization-sensitivity/models
+          cp model_bundle/model.onnx starvision-normalization-sensitivity/models/model.onnx
+          test -s starvision-normalization-sensitivity/models/model.onnx
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "numpy<2" matplotlib requests rasterio pyproj planetary-computer pystac-client onnxruntime
+
+      - name: Compile source
+        run: python -m py_compile starvision-normalization-sensitivity/run_normalization_sensitivity.py
+
+      - name: Run validation-led comparison
+        run: |
+          cd starvision-normalization-sensitivity
+          python run_normalization_sensitivity.py
+
+      - name: Package outputs
+        if: always()
+        run: |
+          mkdir -p starvision-normalization-sensitivity/results
+          if [ ! -f starvision-normalization-sensitivity/results/RUN_COMPLETE.txt ]; then
+            printf 'The experiment did not complete. Review the workflow logs.\n' > starvision-normalization-sensitivity/results/NO_RESULTS.txt
+          fi
+          cd starvision-normalization-sensitivity
+          zip -r ../starvision-normalization-sensitivity-results.zip results
+
+      - name: Upload experiment outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: starvision-normalization-sensitivity
+          path: starvision-normalization-sensitivity-results.zip
+          if-no-files-found: warn
+          retention-days: 14
