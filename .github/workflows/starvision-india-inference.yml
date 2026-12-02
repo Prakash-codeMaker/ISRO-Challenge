@@ -41,9 +41,9 @@ jobs:
 
       - name: Locate ONNX model from downloaded artifact
         run: |
-          mkdir -p models
-          cp model_bundle/model.onnx models/model.onnx
-          test -s models/model.onnx
+          mkdir -p starvision-inference/models
+          cp model_bundle/model.onnx starvision-inference/models/model.onnx
+          test -s starvision-inference/models/model.onnx
 
       - name: Set up Python
         uses: actions/setup-python@v5
