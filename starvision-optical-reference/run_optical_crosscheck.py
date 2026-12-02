@@ -436,7 +436,7 @@ def save_outputs(records, stac_counts):
 
     # Primary comparison chart: S1 predicted fraction vs S2 SCL-water fraction over jointly observed pixels.
     ordered = sorted(matched, key=lambda r: r["date"])
-    labels = [r["date"] + "\n" + str(r["s1_scene"]["platform"]).replace("sentinel-", "S1") for r in ordered]
+    labels = [r["date"] + "\n" + str(r["s1_scene"]["platform"]).replace("sentinel-", "S1") + f" | Δ{r['optical_reference']['date_offset_days']}d" for r in ordered]
     x = np.arange(len(ordered))
     s1_frac, optical_frac, f1, iou = [], [], [], []
     for r in ordered:
@@ -602,7 +602,7 @@ def save_outputs(records, stac_counts):
             "Only clear SCL classes 4, 5, and 6 are used in the primary comparison; clouds, shadows, unclassified and other classes are ignored.",
             "SCL is natively 20 m and resampled to the Sentinel-1 10 m grid using nearest-neighbour; effective reference detail remains limited by 20 m input.",
             "B03/B08 NDWI at 10 m is a diagnostic from the same optical acquisition, not an independent sensor reference.",
-            "Acquisitions can be up to five days apart; actual water changes can occur between dates.",
+            "Primary acquisitions are within five days; explicit extended fallback matches may be six to ten days apart, so timing confidence is lower.",
             "S1 RTC gamma-nought inputs and the Sen1Floods11 GRD training distribution are not guaranteed radiometrically equivalent.",
             "The fixed 5.12 km square is a local window, not a city-wide water map.",
             "Metrics measure agreement with the selected optical reference classes, not absolute hydrological accuracy.",
@@ -659,7 +659,7 @@ def save_outputs(records, stac_counts):
         "- SCL is a general scene-classification layer; it is useful for cross-checking but not a definitive urban water inventory.",
         "- The SCL reference is 20 m even though it is delivered on the 10 m SAR grid.",
         "- NDWI is a separate sensitivity diagnostic from the same optical acquisition, not an independent sensor.",
-        "- Up to five days separate the S1 and S2 acquisitions; changing water levels can affect agreement.",
+        "- Primary matches are within five days; extended fallback matches can be six to ten days apart and are reported separately because changing water levels can affect agreement.",
         "- Report all scores as agreement with the selected Sentinel-2 optical reference, not absolute flood/water accuracy.",
         "",
         "Contains modified Copernicus Sentinel data, processed by Microsoft Planetary Computer (CC-BY-4.0).",
