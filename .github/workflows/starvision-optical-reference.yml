@@ -1,0 +1,84 @@
+name: STAR.VISION time-matched optical cross-check
+
+on:
+  push:
+    branches:
+      - starvision-water-intelligence
+    paths:
+      - 'starvision-optical-reference/**'
+      - '.github/workflows/starvision-optical-reference.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: starvision-optical-reference
+  cancel-in-progress: false
+
+jobs:
+  optical-reference:
+    name: Sentinel-2 reference comparison for Pune Sentinel-1 masks
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      NUMEXPR_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download validated ONNX model
+        uses: actions/download-artifact@v4
+        with:
+          name: starvision-complete-real-satellite-results
+          path: model_bundle
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 46850470307
+
+      - name: Place model
+        run: |
+          mkdir -p starvision-optical-reference/models
+          cp model_bundle/model.onnx starvision-optical-reference/models/model.onnx
+          test -s starvision-optical-reference/models/model.onnx
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install CPU geospatial dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "numpy<2" matplotlib requests rasterio pyproj planetary-computer pystac-client onnxruntime
+
+      - name: Compile source
+        run: python -m py_compile starvision-optical-reference/run_optical_crosscheck.py
+
+      - name: Run time-matched optical comparison
+        run: |
+          cd starvision-optical-reference
+          python run_optical_crosscheck.py
+
+      - name: Package outputs
+        if: always()
+        run: |
+          mkdir -p starvision-optical-reference/results
+          if [ ! -f starvision-optical-reference/results/RUN_COMPLETE.txt ]; then
+            printf 'Optical cross-check did not complete. Review the workflow logs.\n' > starvision-optical-reference/results/NO_RESULTS.txt
+          fi
+          cd starvision-optical-reference
+          zip -r ../starvision-optical-reference-results.zip results
+
+      - name: Upload optical reference bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: starvision-optical-reference
+          path: starvision-optical-reference-results.zip
+          if-no-files-found: warn
+          retention-days: 14
