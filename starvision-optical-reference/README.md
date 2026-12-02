@@ -6,6 +6,7 @@ This workflow adds a time-matched optical cross-check for the existing Pune Sent
 
 - Recreates the 12 Sentinel-1 observations over a fixed 512 × 512 window centred at Pune (73.8567° E, 18.5204° N), descending relative orbit 136, with Sentinel-1A and Sentinel-1D selected separately.
 - Searches the public sentinel-2-l2a collection for the nearest optical acquisition within ±5 days of each Sentinel-1 scene.
+- If no usable primary match exists, tries an explicitly labelled fallback within ±10 days. Six-to-ten-day matches are reported separately from primary matches.
 - Tie-breaks candidates by lower scene-level cloud cover, then records the actual time difference and the clear-pixel fraction over the local window.
 - Reprojects Sentinel-2 assets onto the exact Sentinel-1 map grid. B03/B08 reflectance are bilinearly resampled; the categorical SCL layer is nearest-neighbour resampled.
 
@@ -24,7 +25,7 @@ B03 green and B08 near-infrared are used to calculate NDWI = (B03 - B08) / (B03 
 
 Sentinel-2 is a different sensor modality from Sentinel-1 SAR, so the comparison provides an independent optical perspective. However, SCL is itself a satellite-derived scene-classification product, not field-verified local water truth. NDWI is calculated from the same Sentinel-2 image and is therefore a second diagnostic from the same sensor, not a second independent reference.
 
-The selected dates may be separated by up to five days. In rapidly changing water conditions, real changes can occur between acquisitions. Cloud and shadow masking also removes some areas from evaluation. All scores must be described as agreement with time-matched Sentinel-2 optical reference classes, not absolute flood accuracy.
+Primary matches are within five days; fallback matches may be six to ten days apart and are reported separately. In rapidly changing water conditions, real changes can occur between acquisitions. Cloud and shadow masking also removes some areas from evaluation. All scores must be described as agreement with time-matched Sentinel-2 optical reference classes, not absolute flood accuracy.
 
 ## Run
 
