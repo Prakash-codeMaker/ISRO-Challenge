@@ -1,0 +1,186 @@
+name: STAR.VISION checkpoint-only ONNX validation
+
+on:
+  push:
+    branches:
+      - starvision-water-intelligence
+    paths:
+      - '.github/workflows/starvision-onnx-fix.yml'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  export-and-validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out project code
+        uses: actions/checkout@v4
+
+      - name: Download the completed real-data experiment artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: starvision-real-satellite-results
+          run-id: 46836813046
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: prior-artifact
+
+      - name: Restore reports and trained checkpoint
+        run: |
+          unzip -q prior-artifact/starvision-results-bundle.zip -d restored
+          mkdir -p results
+          cp -a restored/results/. results/
+          test -s results/best_model.pt
+          test -s results/unet_metrics.json
+          echo "Restored trained checkpoint and audited real-data results."
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install CPU ONNX runtime
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install onnx onnxruntime numpy
+
+      - name: Export checkpoint and validate ONNX parity
+        run: |
+          python - <<'PY'
+          import json, statistics, time
+          from pathlib import Path
+          import numpy as np
+          import torch
+          from torch import nn
+
+          class DoubleConv(nn.Module):
+              def __init__(self, a, b):
+                  super().__init__()
+                  self.net = nn.Sequential(
+                      nn.Conv2d(a,b,3,padding=1,bias=False), nn.BatchNorm2d(b), nn.ReLU(inplace=True),
+                      nn.Conv2d(b,b,3,padding=1,bias=False), nn.BatchNorm2d(b), nn.ReLU(inplace=True)
+                  )
+              def forward(self, x): return self.net(x)
+
+          class SmallUNet(nn.Module):
+              def __init__(self, base=16):
+                  super().__init__()
+                  self.pool=nn.MaxPool2d(2)
+                  self.e1=DoubleConv(2,base); self.e2=DoubleConv(base,base*2)
+                  self.e3=DoubleConv(base*2,base*4); self.b=DoubleConv(base*4,base*8)
+                  self.u3=nn.ConvTranspose2d(base*8,base*4,2,2); self.d3=DoubleConv(base*8,base*4)
+                  self.u2=nn.ConvTranspose2d(base*4,base*2,2,2); self.d2=DoubleConv(base*4,base*2)
+                  self.u1=nn.ConvTranspose2d(base*2,base,2,2); self.d1=DoubleConv(base*2,base)
+                  self.head=nn.Conv2d(base,2,1)
+              def forward(self,x):
+                  a=self.e1(x); b=self.e2(self.pool(a)); c=self.e3(self.pool(b)); d=self.b(self.pool(c))
+                  z=self.d3(torch.cat([self.u3(d),c],1))
+                  z=self.d2(torch.cat([self.u2(z),b],1))
+                  z=self.d1(torch.cat([self.u1(z),a],1))
+                  return self.head(z)
+
+          torch.set_num_threads(4)
+          ckpt = torch.load("results/best_model.pt", map_location="cpu", weights_only=True)
+          model = SmallUNet().eval()
+          model.load_state_dict(ckpt["model_state"])
+          dummy = torch.zeros(1,2,512,512,dtype=torch.float32)
+          onnx_path = Path("results/model.onnx")
+          # Explicitly use the stable legacy exporter; avoids a dependency on onnxscript.
+          torch.onnx.export(
+              model, dummy, str(onnx_path),
+              input_names=["sentinel1_vv_vh"], output_names=["class_logits"],
+              opset_version=17, dynamo=False,
+              dynamic_axes={"sentinel1_vv_vh":{0:"batch"}, "class_logits":{0:"batch"}}
+          )
+
+          import onnx
+          import onnxruntime as ort
+          graph = onnx.load(str(onnx_path))
+          onnx.checker.check_model(graph)
+          rng = np.random.default_rng(42)
+          sample = rng.uniform(0.0,1.0,size=(1,2,512,512)).astype(np.float32)
+          with torch.no_grad():
+              torch_logits = model(torch.from_numpy(sample)).numpy()
+          session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+          input_name = session.get_inputs()[0].name
+          output_name = session.get_outputs()[0].name
+          ort_logits = session.run([output_name], {input_name: sample})[0]
+          latencies = []
+          for _ in range(3): session.run([output_name], {input_name: sample})
+          for _ in range(15):
+              t0=time.perf_counter()
+              session.run([output_name], {input_name: sample})
+              latencies.append((time.perf_counter()-t0)*1000)
+          result = {
+              "checkpoint_epoch": int(ckpt["epoch"]),
+              "input": "seeded synthetic normalized 512x512 input; only for framework parity and CPU latency",
+              "max_abs_logit_diff": float(np.max(np.abs(torch_logits-ort_logits))),
+              "mean_abs_logit_diff": float(np.mean(np.abs(torch_logits-ort_logits))),
+              "argmax_masks_equal": bool(np.array_equal(torch_logits.argmax(1),ort_logits.argmax(1))),
+              "onnx_validated_by_checker": True,
+              "onnx_size_bytes": int(onnx_path.stat().st_size),
+              "cpu_latency_ms_median": float(statistics.median(latencies)),
+              "cpu_latency_ms_p95": float(np.percentile(latencies,95)),
+              "warmup_runs": 3, "measured_runs": 15,
+              "caution": "Synthetic-input parity and latency do not measure satellite accuracy or STAR.VISION hardware performance."
+          }
+          Path("results/onnx_validation.json").write_text(json.dumps(result,indent=2))
+          print(json.dumps(result,indent=2))
+          PY
+
+      - name: Create technical summary
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          m=json.loads(Path("results/unet_metrics.json").read_text())
+          b=json.loads(Path("results/otsu_baseline.json").read_text())
+          a=json.loads(Path("results/summary.json").read_text())
+          o=json.loads(Path("results/onnx_validation.json").read_text())
+          t=m["test_metrics"]
+          ob=m.get("additional_bolivia_holdout",{}).get("metrics",{})
+          text=f'''# STAR.VISION Satellite Water Intelligence — experiment report
+
+          ## Dataset audit
+
+          Sen1Floods11 v1.1 hand-labelled subset: {a["chips"]} paired chips audited across {len(a["events"])} flood-event groups. Readable chips: {a["readable_chips"]}; structural raster errors: {a["structural_errors"]}. No-data labels are ignored in training and scoring.
+
+          ## Official test split
+
+          Compact Sentinel-1 VV/VH U-Net, selected using the official validation set; best epoch {m["best_epoch"]}. Train / validation / test chips: {m["train_chips"]} / {m["validation_chips"]} / {m["test_chips"]}.
+
+          - Accuracy: {t["accuracy"]:.4f}
+          - Water precision: {t["water_precision"]:.4f}
+          - Water recall: {t["water_recall"]:.4f}
+          - Water F1: {t["water_f1"]:.4f}
+          - Water IoU: {t["water_iou"]:.4f}
+
+          Otsu VH-threshold baseline on the official test split: water F1 {b["official_test"]["water_f1"]:.4f}; water IoU {b["official_test"]["water_iou"]:.4f}.
+
+          ## Additional geographic holdout
+
+          {f'Optional Bolivia holdout (15 chips): water F1 {ob.get("water_f1",float("nan")):.4f}; water IoU {ob.get("water_iou",float("nan")):.4f}. It was not used for training or model selection.' if ob else 'No separate Bolivia holdout was available.'}
+
+          ## ONNX runtime
+
+          ONNX graph passed the checker. Max absolute logit difference: {o["max_abs_logit_diff"]:.8f}; argmax masks identical: {o["argmax_masks_equal"]}. CPU median latency: {o["cpu_latency_ms_median"]:.2f} ms; model size: {o["onnx_size_bytes"]} bytes.
+
+          ## Limitations
+
+          This is a short five-epoch baseline experiment, not a tuned operational flood-monitoring system. The 90-chip canonical test split is not a fully independent global geographic test. The 15-chip optional Bolivia holdout is small. ONNX parity/latency used seeded synthetic normalized input and does not establish real-scene accuracy or performance on STAR.VISION hardware. No Pune-area inference or local ground-truth evaluation has yet been performed.
+          '''
+          Path("results/technical_report.md").write_text(text)
+          PY
+
+      - name: Upload complete real-data and ONNX results
+        uses: actions/upload-artifact@v4
+        with:
+          name: starvision-complete-real-satellite-results
+          path: results/
+          if-no-files-found: error
+          retention-days: 30
