@@ -93,23 +93,24 @@ def search_same_orbit_scenes():
         key=lambda item: item.properties.get("datetime")
         or datetime.min.replace(tzinfo=timezone.utc)
     )
-    if len(eligible) < 3:
-        counts = {}
-        for item in raw_items:
-            p = item.properties
-            key = (str(p.get("sat:orbit_state")), p.get("sat:relative_orbit"))
-            counts[str(key)] = counts.get(str(key), 0) + 1
+    groups = {}
+    for item in eligible:
+        platform = str(item.properties.get("platform", "unknown"))
+        groups.setdefault(platform, []).append(item)
+    groups = {platform: items for platform, items in groups.items() if len(items) >= 2}
+    if not groups:
         raise RuntimeError(
-            f"Only {len(eligible)} scenes for {TARGET_ORBIT_STATE} orbit "
-            f"{TARGET_RELATIVE_ORBIT}; need at least 3 for a defensible time series. "
-            f"Available orbit counts: {counts}"
+            f"No spacecraft has at least two scenes for {TARGET_ORBIT_STATE} "
+            f"orbit {TARGET_RELATIVE_ORBIT}. Cannot calculate within-platform change."
         )
-    # Pick evenly spaced dates across the available year, preserving the same orbit.
-    indices = np.linspace(0, len(eligible) - 1, num=min(MAX_SCENES, len(eligible)))
-    chosen_indices = sorted(set(int(round(value)) for value in indices))
-    selected = [eligible[index] for index in chosen_indices]
-    return raw_items, eligible, selected
-
+    selected, counts = [], {}
+    for platform, items in sorted(groups.items()):
+        counts[platform] = len(items)
+        # Select evenly spaced dates independently within each spacecraft.
+        indices = np.linspace(0, len(items) - 1, num=min(MAX_SCENES, len(items)))
+        chosen = sorted(set(int(round(value)) for value in indices))
+        selected.extend(items[index] for index in chosen)
+    return raw_items, eligible, selected, counts
 
 def describe_item(item) -> dict:
     p = item.properties
@@ -318,62 +319,105 @@ def run_parallel_inference(items):
 
 
 def add_temporal_comparisons(results):
-    baseline = results[0]
-    base_mask = baseline["_mask"]
-    base_valid = base_mask != 255
-    base_water = base_mask == 1
+    # Never calculate a cross-platform delta: S1A and S1D are separate time series.
+    groups = {}
     for result in results:
-        mask = result["_mask"]
-        valid = (mask != 255) & base_valid
-        water = mask == 1
-        count = int(valid.sum())
-        base_count = int(np.sum(base_water & valid))
-        current_count = int(np.sum(water & valid))
-        gain = int(np.sum(water & ~base_water & valid))
-        loss = int(np.sum(base_water & ~water & valid))
-        union = int(np.sum((water | base_water) & valid))
-        intersection = int(np.sum(water & base_water & valid))
-        result["change_vs_first_date"] = {
-            "reference_date": baseline["date"],
-            "water_area_delta_km2": (current_count - base_count) * PIXEL_AREA_KM2,
-            "water_area_percent_change": (
-                (current_count - base_count) / base_count * 100 if base_count else None
+        groups.setdefault(result["scene"]["platform"], []).append(result)
+    summaries = {}
+    for platform, platform_results in groups.items():
+        platform_results.sort(key=lambda value: value["date"])
+        baseline = platform_results[0]
+        base_mask = baseline["_mask"]
+        base_valid = base_mask != 255
+        base_water = base_mask == 1
+        for result in platform_results:
+            mask = result["_mask"]
+            valid = (mask != 255) & base_valid
+            water = mask == 1
+            base_count = int(np.sum(base_water & valid))
+            current_count = int(np.sum(water & valid))
+            gain = int(np.sum(water & ~base_water & valid))
+            loss = int(np.sum(base_water & ~water & valid))
+            union = int(np.sum((water | base_water) & valid))
+            intersection = int(np.sum(water & base_water & valid))
+            result["change_vs_first_same_platform_date"] = {
+                "reference_date": baseline["date"],
+                "water_area_delta_km2": (current_count - base_count) * PIXEL_AREA_KM2,
+                "water_area_percent_change": (
+                    (current_count - base_count) / base_count * 100 if base_count else None
+                ),
+                "newly_predicted_water_pixels": gain,
+                "no_longer_predicted_water_pixels": loss,
+                "mask_intersection_over_union_vs_first_date": intersection / union if union else 1.0,
+                "common_valid_pixels": int(valid.sum()),
+            }
+        first = platform_results[0]
+        last = platform_results[-1]
+        first_area = first["predicted_water_area_km2"]
+        last_area = last["predicted_water_area_km2"]
+        summaries[platform] = {
+            "scene_count": len(platform_results),
+            "first_date": first["date"],
+            "last_date": last["date"],
+            "first_predicted_water_area_km2": first_area,
+            "last_predicted_water_area_km2": last_area,
+            "absolute_change_km2": last_area - first_area,
+            "relative_change_percent": (
+                (last_area - first_area) / first_area * 100 if first_area else None
             ),
-            "newly_predicted_water_pixels": gain,
-            "no_longer_predicted_water_pixels": loss,
-            "mask_intersection_over_union_vs_first_date": intersection / union if union else 1.0,
-            "common_valid_pixels": count,
+            "warning": "Within-platform model-prediction comparison only; not ground truth.",
         }
-    return results
+    return results, summaries
 
 
-def make_outputs(results, training_stats, raw_count, orbit_count):
-    dates = [datetime.fromisoformat(result["date"]) for result in results]
-    areas = [result["predicted_water_area_km2"] for result in results]
-    percents = [result["predicted_water_percent"] for result in results]
-
-    fig, axes = plt.subplots(2, 1, figsize=(11, 8), sharex=True)
-    axes[0].plot(dates, areas, marker="o", linewidth=2)
-    axes[0].set_ylabel("Predicted water area (km²)")
-    axes[0].set_title("Pune — same-orbit Sentinel-1 water prediction time series")
-    axes[0].grid(True, alpha=0.3)
-    axes[1].plot(dates, percents, marker="o", linewidth=2)
-    axes[1].set_ylabel("Predicted water (%)")
-    axes[1].set_xlabel("Acquisition date (UTC)")
-    axes[1].grid(True, alpha=0.3)
-    axes[1].xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
+def make_outputs(results, training_stats, raw_count, orbit_count, platform_counts, platform_summaries):
+    OUT.mkdir(parents=True, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(11, 5.5))
+    for platform in sorted({result["scene"]["platform"] for result in results}):
+        subset = [result for result in results if result["scene"]["platform"] == platform]
+        dates = [datetime.fromisoformat(result["date"]) for result in subset]
+        areas = [result["predicted_water_area_km2"] for result in subset]
+        ax.plot(dates, areas, marker="o", linewidth=2, label=platform)
+    ax.set_title(
+        f"Pune predicted water extent — descending relative orbit {TARGET_RELATIVE_ORBIT}\n"
+        "Separate spacecraft series; no S1A-to-S1D trend is drawn"
+    )
+    ax.set_ylabel("Predicted water area (km²)")
+    ax.set_xlabel("Acquisition date (UTC)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(title="Spacecraft")
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
     fig.autofmt_xdate()
     fig.tight_layout()
     fig.savefig(OUT / "pune_water_timeseries.png", dpi=170, bbox_inches="tight")
     plt.close(fig)
 
+    platforms = sorted({result["scene"]["platform"] for result in results})
+    fig, axes = plt.subplots(len(platforms), 1, figsize=(11, 4.2 * len(platforms)), squeeze=False)
+    for row_index, platform in enumerate(platforms):
+        subset = [result for result in results if result["scene"]["platform"] == platform]
+        dates = [result["date"] for result in subset]
+        percentages = [result["predicted_water_percent"] for result in subset]
+        ax = axes[row_index, 0]
+        ax.bar(dates, percentages)
+        ax.set_title(f"{platform} — orbit {TARGET_RELATIVE_ORBIT}")
+        ax.set_ylabel("Predicted water (%)")
+        ax.grid(True, axis="y", alpha=0.3)
+        ax.tick_params(axis="x", labelrotation=35)
+    fig.tight_layout()
+    fig.savefig(OUT / "pune_platform_comparison.png", dpi=160, bbox_inches="tight")
+    plt.close(fig)
+
     n = len(results)
-    fig, axes = plt.subplots(2, n, figsize=(4.1 * n, 8), squeeze=False)
+    fig, axes = plt.subplots(2, n, figsize=(3.7 * n, 7), squeeze=False)
     for index, result in enumerate(results):
         with rasterio.open(result["mask_path"]) as source:
             mask = source.read(1)
-        axes[0, index].imshow(mask, cmap="Blues", vmin=0, vmax=1)
-        axes[0, index].set_title(f"{result['date']}\n{result['predicted_water_percent']:.1f}% water")
+        axes[0, index].imshow(np.ma.masked_where(mask == 255, mask), cmap="Blues", vmin=0, vmax=1)
+        axes[0, index].set_title(
+            f"{result['date']}\n{result['scene']['platform']}\n"
+            f"{result['predicted_water_percent']:.2f}%"
+        )
         axes[1, index].bar(
             ["Water", "Non-water"],
             [result["predicted_water_area_km2"],
@@ -381,7 +425,7 @@ def make_outputs(results, training_stats, raw_count, orbit_count):
         )
         axes[1, index].set_title(f"{result['predicted_water_area_km2']:.3f} km²")
         axes[1, index].set_ylabel("Area (km²)")
-        axes[1, index].tick_params(axis="x", labelrotation=30)
+        axes[1, index].tick_params(axis="x", labelrotation=35)
         for axis in axes[:, index]:
             axis.grid(False)
     fig.suptitle(
@@ -395,13 +439,6 @@ def make_outputs(results, training_stats, raw_count, orbit_count):
     for result in results:
         clean = {key: value for key, value in result.items() if key != "_mask"}
         serializable.append(clean)
-
-    first_area = areas[0]
-    last_area = areas[-1]
-    slope = (
-        float(np.polyfit(np.arange(len(areas)), areas, 1)[0])
-        if len(areas) >= 2 else 0.0
-    )
     summary = {
         "status": "completed",
         "area": "Pune city-centre fixed 512 x 512 window",
@@ -412,23 +449,24 @@ def make_outputs(results, training_stats, raw_count, orbit_count):
         "stac_collection": COLLECTION,
         "raw_catalog_items": raw_count,
         "eligible_same_orbit_items": orbit_count,
+        "eligible_items_by_platform": platform_counts,
         "selected_scene_count": len(results),
+        "selected_scene_count_by_platform": {
+            platform: sum(1 for result in results if result["scene"]["platform"] == platform)
+            for platform in platforms
+        },
         "orbit_state": TARGET_ORBIT_STATE,
         "relative_orbit": TARGET_RELATIVE_ORBIT,
-        "selection_method": "Evenly spaced scene dates across the available interval, one orbit only",
+        "selection_method": (
+            "Evenly spaced scene dates independently within each spacecraft; "
+            "all remain descending relative orbit 136."
+        ),
         "training_reference_stats_sample": training_stats,
+        "within_platform_temporal_summaries": platform_summaries,
         "time_series": serializable,
-        "temporal_summary": {
-            "first_date": results[0]["date"],
-            "last_date": results[-1]["date"],
-            "first_predicted_water_area_km2": first_area,
-            "last_predicted_water_area_km2": last_area,
-            "absolute_change_km2": last_area - first_area,
-            "relative_change_percent": (last_area - first_area) / first_area * 100 if first_area else None,
-            "linear_area_slope_km2_per_selected_acquisition": slope,
-        },
         "limitations": [
             "Predicted water extent is not ground-truth water extent; no Pune reference labels were available.",
+            "Sentinel-1A and Sentinel-1D outputs are reported as separate series; no cross-platform change is inferred.",
             "RTC gamma-nought and Sen1Floods11 GRD-derived dB share units after conversion but do not have guaranteed identical radiometric normalization.",
             "A fixed 5.12 km window is a local demonstration, not a city-wide map.",
             "Smooth non-water surfaces, radar shadow and seasonal surface changes can affect predictions.",
@@ -439,53 +477,62 @@ def make_outputs(results, training_stats, raw_count, orbit_count):
     (OUT / "pune_timeseries_summary.json").write_text(json.dumps(summary, indent=2))
     with (OUT / "pune_timeseries.csv").open("w", newline="", encoding="utf-8") as handle:
         columns = [
-            "date", "scene_id", "water_pixels", "valid_pixels",
+            "date", "platform", "relative_orbit", "scene_id", "water_pixels", "valid_pixels",
             "predicted_water_percent", "predicted_water_area_km2",
-            "water_area_delta_km2_vs_first", "water_area_percent_change_vs_first",
-            "mask_iou_vs_first", "new_water_pixels", "lost_water_pixels",
+            "water_area_delta_km2_vs_first_same_platform",
+            "water_area_percent_change_vs_first_same_platform",
+            "mask_iou_vs_first_same_platform", "new_water_pixels", "lost_water_pixels",
         ]
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         for result in results:
-            delta = result["change_vs_first_date"]
+            delta = result["change_vs_first_same_platform_date"]
             writer.writerow({
                 "date": result["date"],
+                "platform": result["scene"]["platform"],
+                "relative_orbit": result["scene"]["relative_orbit"],
                 "scene_id": result["scene"]["id"],
                 "water_pixels": result["water_pixels"],
                 "valid_pixels": result["valid_pixels"],
                 "predicted_water_percent": result["predicted_water_percent"],
                 "predicted_water_area_km2": result["predicted_water_area_km2"],
-                "water_area_delta_km2_vs_first": delta["water_area_delta_km2"],
-                "water_area_percent_change_vs_first": delta["water_area_percent_change"],
-                "mask_iou_vs_first": delta["mask_intersection_over_union_vs_first_date"],
+                "water_area_delta_km2_vs_first_same_platform": delta["water_area_delta_km2"],
+                "water_area_percent_change_vs_first_same_platform": delta["water_area_percent_change"],
+                "mask_iou_vs_first_same_platform": delta["mask_intersection_over_union_vs_first_date"],
                 "new_water_pixels": delta["newly_predicted_water_pixels"],
                 "lost_water_pixels": delta["no_longer_predicted_water_pixels"],
             })
     print(json.dumps({
         "status": "completed",
-        "selected_dates": [result["date"] for result in results],
-        "water_area_km2": [round(value, 4) for value in areas],
-        "water_percent": [round(value, 3) for value in percents],
-        "temporal_summary": summary["temporal_summary"],
+        "selected_dates_by_platform": {
+            platform: [result["date"] for result in results if result["scene"]["platform"] == platform]
+            for platform in platforms
+        },
+        "water_area_km2_by_platform": {
+            platform: [round(result["predicted_water_area_km2"], 4)
+                       for result in results if result["scene"]["platform"] == platform]
+            for platform in platforms
+        },
+        "within_platform_temporal_summaries": platform_summaries,
     }, indent=2), flush=True)
-
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     DATA.mkdir(parents=True, exist_ok=True)
     if not MODEL.exists() or MODEL.stat().st_size < 1000:
         raise FileNotFoundError(f"Trained ONNX model missing: {MODEL}")
-    raw_items, eligible, selected = search_same_orbit_scenes()
+    raw_items, eligible, selected, platform_counts = search_same_orbit_scenes()
     print(
         f"STAC returned {len(raw_items)} items; {len(eligible)} matched "
         f"{TARGET_ORBIT_STATE} orbit {TARGET_RELATIVE_ORBIT}; "
-        f"selected {[item.properties.get('datetime') for item in selected]}",
+        f"platform counts={platform_counts}; "
+        f"selected={[(item.properties.get('platform'), item.properties.get('datetime')) for item in selected]}",
         flush=True,
     )
     training_stats = download_training_reference_stats()
     results = run_parallel_inference(selected)
-    results = add_temporal_comparisons(results)
-    make_outputs(results, training_stats, len(raw_items), len(eligible))
+    results, platform_summaries = add_temporal_comparisons(results)
+    make_outputs(results, training_stats, len(raw_items), len(eligible), platform_counts, platform_summaries)
     (OUT / "RUN_COMPLETE.txt").write_text(
         "Same-orbit Pune Sentinel-1 RTC time-series inference completed. "
         "See CSV/JSON, charts and georeferenced per-date masks.\n"
