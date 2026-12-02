@@ -1,0 +1,83 @@
+name: STAR.VISION held-out India-chip inference
+
+on:
+  push:
+    branches:
+      - starvision-water-intelligence
+    paths:
+      - 'starvision-inference/**'
+      - '.github/workflows/starvision-india-inference.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: starvision-india-inference-\${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  infer:
+    name: ONNX inference and georeferenced water-mask export
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      NUMEXPR_NUM_THREADS: '2'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download the previously validated model artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: starvision-complete-real-satellite-results
+          path: model_bundle
+          github-token: \${{ secrets.GITHUB_TOKEN }}
+          repository: \${{ github.repository }}
+          run-id: 46850470307
+
+      - name: Extract ONNX model
+        run: |
+          unzip -q model_bundle/starvision-complete-real-satellite-results.zip -d models
+          test -s models/model.onnx
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install CPU inference dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "numpy<2" pandas matplotlib requests rasterio onnxruntime
+
+      - name: Run held-out India-chip inference
+        run: |
+          cd starvision-inference
+          python run_india_inference.py
+
+      - name: Package inference outputs
+        if: always()
+        run: |
+          if [ -d starvision-inference/results ]; then
+            cd starvision-inference
+            zip -r ../starvision-india-inference-results.zip results
+          else
+            mkdir -p starvision-inference/results
+            printf 'Inference did not reach result generation. Review the Actions logs.\n' > starvision-inference/results/NO_RESULTS.txt
+            cd starvision-inference
+            zip -r ../starvision-india-inference-results.zip results
+          fi
+
+      - name: Upload inference bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: starvision-india-inference-results
+          path: starvision-india-inference-results.zip
+          if-no-files-found: warn
+          retention-days: 14
