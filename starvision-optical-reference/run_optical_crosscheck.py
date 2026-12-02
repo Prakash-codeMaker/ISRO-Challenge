@@ -41,7 +41,8 @@ MODEL = ROOT / "models" / "model.onnx"
 SCL_CLEAR_LAND_CLASSES = (4, 5)
 SCL_WATER_CLASS = 6
 SCL_INVALID_CLASSES = (0, 1, 2, 3, 7, 8, 9, 10, 11)
-MAX_DATE_OFFSET_DAYS = 5
+PRIMARY_DATE_OFFSET_DAYS = 5
+MAX_DATE_OFFSET_DAYS = 10
 
 
 def safe_float(value, fallback=999.0) -> float:
@@ -357,6 +358,12 @@ def evaluate_one_optical_candidate(item, target, s1_prediction, s1_valid, s1_pro
             (datetime.fromisoformat(str(item.properties["datetime"]).replace("Z", "+00:00")).date()
              - date.fromisoformat(target["date"])).days
         ),
+        "timing_class": (
+            "primary_0_to_5_days"
+            if abs((datetime.fromisoformat(str(item.properties["datetime"]).replace("Z", "+00:00")).date()
+                    - date.fromisoformat(target["date"])).days) <= PRIMARY_DATE_OFFSET_DAYS
+            else "extended_6_to_10_days"
+        ),
         "diagnostics": diagnostics,
         "scl_reference_metrics": primary_metrics,
         "ndwi_0_2_sensitivity_metrics": ndwi_metrics,
@@ -394,7 +401,7 @@ def process_s1_scene(item, s2_candidates, session, input_name, output_name):
             result["candidate_selection"] = {
                 "date_delta_days": delta,
                 "scene_cloud_cover_percent": cloud,
-                "selection_rule": "Nearest acquisition date within ±5 days; tie-break on lower scene-level cloud cover; then optical AOI mask quality is reported.",
+                "selection_rule": "Nearest acquisition date within ±5 days where usable; if none is usable, fallback up to ±10 days. Tie-break on lower scene-level cloud cover. Extended matches are flagged separately.",
             }
             record = {
                 "date": target["date"], "s1_scene": scene,
@@ -488,7 +495,7 @@ def save_outputs(records, stac_counts):
     plt.close(fig)
 
     fields = [
-        "date", "s1_platform", "s1_scene_id", "s2_scene_id", "s2_date", "date_offset_days",
+        "date", "s1_platform", "s1_scene_id", "s2_scene_id", "s2_date", "date_offset_days", "timing_class",
         "scene_cloud_cover_percent", "clear_reference_fraction", "joint_valid_fraction",
         "s1_water_percent_joint", "s2_scl_water_percent_joint",
         "precision", "recall", "f1", "iou", "ndwi_median_scl_water", "ndwi_median_scl_land",
@@ -512,6 +519,7 @@ def save_outputs(records, stac_counts):
                 "s2_scene_id": optical["s2_scene"]["id"],
                 "s2_date": str(optical["s2_scene"]["datetime"])[:10],
                 "date_offset_days": optical["date_offset_days"],
+                "timing_class": optical["timing_class"],
                 "scene_cloud_cover_percent": optical["s2_scene"]["cloud_cover_percent_scene_level"],
                 "clear_reference_fraction": d["clear_reference_fraction_of_chip"],
                 "joint_valid_fraction": d["joint_valid_fraction_of_chip"],
@@ -528,6 +536,38 @@ def save_outputs(records, stac_counts):
     for r in records:
         clean = {k: v for k, v in r.items() if k != "_arrays"}
         clean_records.append(clean)
+    primary_matches = [r for r in matched if r["optical_reference"]["timing_class"] == "primary_0_to_5_days"]
+    extended_matches = [r for r in matched if r["optical_reference"]["timing_class"] == "extended_6_to_10_days"]
+
+    platform_metrics = {}
+    for platform in sorted({r["s1_scene"]["platform"] for r in matched}):
+        platform_metrics[platform] = {}
+        for timing_class, subset in (
+            ("primary_0_to_5_days", [r for r in primary_matches if r["s1_scene"]["platform"] == platform]),
+            ("extended_6_to_10_days", [r for r in extended_matches if r["s1_scene"]["platform"] == platform]),
+        ):
+            if not subset:
+                platform_metrics[platform][timing_class] = {"scene_count": 0, "metrics": None}
+                continue
+            tp = sum(r["optical_reference"]["scl_reference_metrics"]["tp"] for r in subset)
+            fp = sum(r["optical_reference"]["scl_reference_metrics"]["fp"] for r in subset)
+            fn = sum(r["optical_reference"]["scl_reference_metrics"]["fn"] for r in subset)
+            tn = sum(r["optical_reference"]["scl_reference_metrics"]["tn"] for r in subset)
+            precision = tp / (tp + fp) if tp + fp else 0.0
+            recall = tp / (tp + fn) if tp + fn else 0.0
+            f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+            iou = tp / (tp + fp + fn) if tp + fp + fn else 0.0
+            platform_metrics[platform][timing_class] = {
+                "scene_count": len(subset),
+                "metrics": {
+                    "precision": precision, "recall": recall, "f1": f1, "iou": iou,
+                    "tp": tp, "fp": fp, "fn": fn, "tn": tn,
+                    "macro_scene_f1": float(np.mean([r["optical_reference"]["scl_reference_metrics"]["f1"] for r in subset])),
+                    "mean_date_offset_days": float(np.mean([r["optical_reference"]["date_offset_days"] for r in subset])),
+                    "mean_clear_reference_fraction": float(np.mean([r["optical_reference"]["diagnostics"]["clear_reference_fraction_of_chip"] for r in subset])),
+                },
+            }
+
     summary = {
         "status": "completed",
         "experiment": "Time-matched Sentinel-2 L2A optical reference cross-check of Sentinel-1 Pune water masks",
@@ -545,7 +585,10 @@ def save_outputs(records, stac_counts):
         "sentinel2_raw_items": stac_counts["s2_raw"],
         "sentinel2_eligible_items": stac_counts["s2_eligible"],
         "matched_optical_scene_count": len(matched),
+        "primary_matches_0_to_5_days": len(primary_matches),
+        "extended_matches_6_to_10_days": len(extended_matches),
         "no_match_count": len(records) - len(matched),
+        "platform_separated_aggregate_metrics": platform_metrics,
         "reference_definition": {
             "positive_water": "Sentinel-2 L2A SCL class 6 (water)",
             "negative_land": "SCL classes 4 (vegetation) and 5 (not vegetated)",
@@ -590,6 +633,25 @@ def save_outputs(records, stac_counts):
         report.append(
             f"| {r['date']} | {r['s1_scene']['platform']} | {str(o['s2_scene']['datetime'])[:10]} | {o['date_offset_days']} | {o['diagnostics']['clear_reference_fraction_of_chip']:.1%} | {o['scl_reference_metrics']['f1']:.4f} | {o['scl_reference_metrics']['iou']:.4f} | {o['ndwi_0_2_sensitivity_metrics']['f1']:.4f} |"
         )
+    report += [
+        "",
+        "## Timing coverage",
+        f"- Primary near-date matches (0–5 days): {len(primary_matches)}; extended fallback matches (6–10 days): {len(extended_matches)}; no usable match: {len(records) - len(matched)}.",
+        "- Primary and extended matches are kept separately. The extended subset is a lower-temporal-confidence comparison.",
+        "",
+        "## Platform-separated aggregate metrics",
+        "| S1 platform | Timing class | Scenes | Precision | Recall | F1 | IoU | Mean date gap |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for platform, groups in platform_metrics.items():
+        for timing_class, data in groups.items():
+            m = data["metrics"]
+            if not m:
+                report.append(f"| {platform} | {timing_class} | 0 | — | — | — | — | — |")
+            else:
+                report.append(
+                    f"| {platform} | {timing_class} | {data['scene_count']} | {m['precision']:.4f} | {m['recall']:.4f} | {m['f1']:.4f} | {m['iou']:.4f} | {m['mean_date_offset_days']:.2f} d |"
+                )
     report += [
         "",
         "## Important interpretation limits",
