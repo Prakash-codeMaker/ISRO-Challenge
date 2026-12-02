@@ -1,0 +1,71 @@
+name: STAR.VISION satellite water-intelligence experiment
+
+on:
+  push:
+    branches:
+      - starvision-water-intelligence
+    paths:
+      - 'starvision-water-intelligence/**'
+      - '.github/workflows/starvision-water-intelligence.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: starvision-water-intelligence-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  real-data-experiment:
+    name: Real Sen1Floods11 audit, baseline and compact U-Net
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        working-directory: starvision-water-intelligence
+    env:
+      OMP_NUM_THREADS: '4'
+      MKL_NUM_THREADS: '4'
+      OPENBLAS_NUM_THREADS: '4'
+      NUMEXPR_NUM_THREADS: '4'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: starvision-water-intelligence/requirements.txt
+
+      - name: Install CPU-only runtime
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install -r requirements.txt
+
+      - name: Run real-data pipeline
+        run: python run_experiment.py
+
+      - name: Package reports, checkpoints and model (never raw satellite data)
+        if: always()
+        run: |
+          if [ -d results ]; then
+            zip -r ../starvision-results-bundle.zip results
+          else
+            mkdir -p results
+            printf 'Experiment did not reach result generation. Review the Actions logs.\n' > results/NO_RESULTS.txt
+            zip -r ../starvision-results-bundle.zip results
+          fi
+
+      - name: Upload result bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: starvision-real-satellite-results
+          path: starvision-results-bundle.zip
+          if-no-files-found: warn
+          retention-days: 7
