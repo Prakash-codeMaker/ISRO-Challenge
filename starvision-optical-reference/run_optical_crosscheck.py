@@ -132,14 +132,19 @@ def read_s2_on_s1_grid(href: str, target_crs, target_transform, width: int, heig
             with WarpedVRT(src, **vrt_options) as vrt:
                 arr = vrt.read(1, out_dtype="float32")
                 valid = vrt.dataset_mask() > 0
+                scale = float(src.scales[0]) if src.scales else 1.0
+                offset = float(src.offsets[0]) if src.offsets else 0.0
                 meta = {
                     "source_crs": str(src.crs),
                     "source_resolution": [float(v) for v in src.res],
                     "source_nodata": src.nodata,
+                    "scale": scale,
+                    "offset": offset,
                     "resampling": method.name,
                 }
     if np.issubdtype(arr.dtype, np.floating):
         valid &= np.isfinite(arr)
+    arr = arr * scale + offset
     return arr, valid, meta
 
 
@@ -284,6 +289,10 @@ def evaluate_one_optical_candidate(item, target, s1_prediction, s1_valid, s1_pro
     # NDWI is invariant to the common multiplicative scale, so raw scaled values are safe here.
     clear_classes = np.isin(scl.astype(np.int16), [*SCL_CLEAR_LAND_CLASSES, SCL_WATER_CLASS])
     optical_valid = green_valid & nir_valid & scl_valid & clear_classes & np.isfinite(green) & np.isfinite(nir)
+    if optical_valid.mean() < 0.15:
+        raise RuntimeError(
+            f"Insufficient clear Sentinel-2 coverage over the target window: {optical_valid.mean():.1%}"
+        )
     denom = green + nir
     optical_valid &= np.abs(denom) > 1e-6
     ndwi = np.full((height, width), np.nan, dtype=np.float32)
