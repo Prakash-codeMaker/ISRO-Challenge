@@ -1,0 +1,83 @@
+name: STAR.VISION Pune same-orbit time series
+
+on:
+  push:
+    branches:
+      - starvision-water-intelligence
+    paths:
+      - 'starvision-pune-timeseries/**'
+      - '.github/workflows/starvision-pune-timeseries.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: starvision-pune-timeseries
+  cancel-in-progress: false
+
+jobs:
+  timeseries:
+    name: Parallel same-orbit Pune acquisitions and water-extent trend
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      NUMEXPR_NUM_THREADS: '2'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download the validated training model
+        uses: actions/download-artifact@v4
+        with:
+          name: starvision-complete-real-satellite-results
+          path: model_bundle
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 46850470307
+
+      - name: Place model beside time-series script
+        run: |
+          mkdir -p starvision-pune-timeseries/models
+          cp model_bundle/model.onnx starvision-pune-timeseries/models/model.onnx
+          test -s starvision-pune-timeseries/models/model.onnx
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install CPU inference and STAC dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "numpy<2" matplotlib requests rasterio pyproj planetary-computer pystac-client onnxruntime
+
+      - name: Run parallel same-orbit time-series inference
+        run: |
+          cd starvision-pune-timeseries
+          python run_pune_timeseries.py
+
+      - name: Package time-series outputs
+        if: always()
+        run: |
+          if [ -d starvision-pune-timeseries/results ]; then
+            cd starvision-pune-timeseries
+            zip -r ../starvision-pune-timeseries-results.zip results
+          else
+            mkdir -p starvision-pune-timeseries/results
+            printf 'Time-series inference did not reach result generation. Review the Actions logs.\n' > starvision-pune-timeseries/results/NO_RESULTS.txt
+            cd starvision-pune-timeseries
+            zip -r ../starvision-pune-timeseries-results.zip results
+          fi
+
+      - name: Upload time-series bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: starvision-pune-timeseries-results
+          path: starvision-pune-timeseries-results.zip
+          if-no-files-found: warn
+          retention-days: 14
