@@ -14,7 +14,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: starvision-india-inference-${ github.ref }}
+  group: starvision-india-inference
   cancel-in-progress: false
 
 jobs:
@@ -36,8 +36,7 @@ jobs:
         with:
           name: starvision-complete-real-satellite-results
           path: model_bundle
-          github-token: ${ secrets.GITHUB_TOKEN }}
-          repository: ${ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: 46850470307
 
       - name: Extract ONNX model
