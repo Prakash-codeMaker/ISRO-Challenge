@@ -36,6 +36,7 @@ jobs:
         with:
           name: starvision-complete-real-satellite-results
           path: model_bundle
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: 46850470307
 
       - name: Place model
