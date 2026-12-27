@@ -118,7 +118,7 @@ jobs:
                 ('#include "topology-satellite-network.h"',
                  '#include <cstdio>\n#include <cstdlib>\n#include "topology-satellite-network.h"'),
                 ('''        int counter = 0;
-                  while (std::getline(fs, line))''',
+        while (std::getline(fs, line))''',
                  '''        int counter = 0;
                   int32_t orbital_fail_sat_a = -1;
                   int32_t orbital_fail_sat_b = -1;
@@ -135,7 +135,7 @@ jobs:
                   }
                   while (std::getline(fs, line))'''),
                 ('''            m_ipv4_helper.Assign(netDevices);
-                      m_ipv4_helper.NewNetwork();''',
+            m_ipv4_helper.NewNetwork();''',
                  '''            m_ipv4_helper.Assign(netDevices);
                       m_ipv4_helper.NewNetwork();
 
@@ -157,8 +157,8 @@ jobs:
                       }'''),
                 ('''        fs.close();
 
-                  // Completed
-                  std::cout << "    >> Created " << std::to_string(counter) << " ISL(s)" << std::endl;''',
+        // Completed
+        std::cout << "    >> Created " << std::to_string(counter) << " ISL(s)" << std::endl;''',
                  '''        fs.close();
                   if (orbital_failure_requested && !orbital_failure_applied)
                       throw std::runtime_error("ORBITAL_FAILURE_ISL did not match any ISL in isls.txt");
