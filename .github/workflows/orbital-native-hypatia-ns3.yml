@@ -1,0 +1,77 @@
+name: ORBITAL native Hypatia + ns-3.31 paired run
+
+on:
+  push:
+    branches:
+      - "orbital/native-hypatia-ns3-run"
+
+permissions:
+  contents: read
+
+jobs:
+  native-hypatia-ns3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Check out isolated experiment branch
+        uses: actions/checkout@v4
+
+      - name: Prepare evidence directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/orbital-results/experiment"
+
+      - name: Reconstruct pinned runner package
+        shell: bash
+        run: |
+          base64 --decode orbital_native_runner/runner_bundle.b64 > "$RUNNER_TEMP/orbital-runner.zip"
+          unzip -t "$RUNNER_TEMP/orbital-runner.zip"
+          unzip -q "$RUNNER_TEMP/orbital-runner.zip" -d "$RUNNER_TEMP/orbital"
+
+      - name: Build and execute native Hypatia + ns-3.31 paired experiment
+        shell: bash
+        run: |
+          set +e
+          docker build --platform=linux/amd64 \
+            -f "$RUNNER_TEMP/orbital/real_hypatia_ns3/Dockerfile" \
+            -t orbital-hypatia-ns331:ci \
+            "$RUNNER_TEMP/orbital" 2>&1 | tee "$RUNNER_TEMP/orbital-results/docker-build.log"
+          build_rc=${PIPESTATUS[0]}
+          echo "docker_build_exit_code=$build_rc" > "$RUNNER_TEMP/orbital-results/CI_STATUS.txt"
+          if [ "$build_rc" -ne 0 ]; then
+            echo "Native simulator image build failed; see docker-build.log." >> "$RUNNER_TEMP/orbital-results/CI_STATUS.txt"
+            exit "$build_rc"
+          fi
+
+          docker run --rm --platform=linux/amd64 \
+            -v "$RUNNER_TEMP/orbital-results/experiment:/output" \
+            orbital-hypatia-ns331:ci 2>&1 | tee "$RUNNER_TEMP/orbital-results/native-run.log"
+          run_rc=${PIPESTATUS[0]}
+          echo "native_run_exit_code=$run_rc" >> "$RUNNER_TEMP/orbital-results/CI_STATUS.txt"
+          if [ "$run_rc" -ne 0 ]; then
+            echo "Native Hypatia/ns-3 run failed; inspect native-run.log and the build log." >> "$RUNNER_TEMP/orbital-results/CI_STATUS.txt"
+            exit "$run_rc"
+          fi
+          echo "Native paired experiment completed." >> "$RUNNER_TEMP/orbital-results/CI_STATUS.txt"
+
+      - name: Capture runner environment
+        if: always()
+        shell: bash
+        run: |
+          {
+            date -u
+            uname -a
+            docker --version || true
+            docker info 2>/dev/null | sed -n '1,25p' || true
+            git rev-parse HEAD
+            git status --short
+          } > "$RUNNER_TEMP/orbital-results/runner-environment.txt"
+
+      - name: Upload native run evidence and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: orbital-native-hypatia-ns3-${{ github.run_id }}
+          path: ${{ runner.temp }}/orbital-results/
+          if-no-files-found: warn
+          retention-days: 30
