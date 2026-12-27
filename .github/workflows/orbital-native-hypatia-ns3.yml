@@ -16,43 +16,327 @@ jobs:
       - name: Check out isolated experiment branch
         uses: actions/checkout@v4
 
-      - name: Prepare evidence directory
+      - name: Create native experiment container
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/orbital-results/experiment"
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/orbital-docker" "$RUNNER_TEMP/orbital-results"
+          cat > "$RUNNER_TEMP/orbital-docker/Dockerfile" <<'DOCKER'
+          FROM ubuntu:20.04
+          ARG DEBIAN_FRONTEND=noninteractive
+          ARG HYPATIA_COMMIT=0ac531c313eba2335f6344b46347140c3a0d4230
+          ARG BASIC_SIM_COMMIT=3b32597c183e1039be7f0bede17d36d354696776
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+              build-essential gcc g++ make cmake git wget ca-certificates unzip zip \
+              python3 python3-pip python3-setuptools python3-wheel python3-dev \
+              libproj-dev proj-data proj-bin libgeos-dev \
+              openmpi-bin openmpi-common openmpi-doc libopenmpi-dev lcov gnuplot screen \
+              && rm -rf /var/lib/apt/lists/*
+          RUN git clone https://github.com/snkas/hypatia.git /opt/hypatia \
+              && git -C /opt/hypatia checkout --detach "$HYPATIA_COMMIT" \
+              && git -C /opt/hypatia submodule update --init --recursive \
+              && test "$(git -C /opt/hypatia rev-parse HEAD)" = "$HYPATIA_COMMIT" \
+              && test "$(git -C /opt/hypatia/ns3-sat-sim/simulator/contrib/basic-sim rev-parse HEAD)" = "$BASIC_SIM_COMMIT"
+          RUN python3 -m pip install --upgrade "pip<25.1" \
+              && python3 -m pip install --no-cache-dir \
+                 numpy astropy ephem networkx sgp4 geopy matplotlib statsmodels cartopy \
+                 git+https://github.com/snkas/exputilpy.git@v1.6 \
+                 git+https://github.com/snkas/networkload.git@v1.3
+          RUN cd /opt/hypatia/ns3-sat-sim && bash build.sh --optimized
+          COPY runner.py /opt/orbital/runner.py
+          RUN python3 -m py_compile /opt/orbital/runner.py
+          ENV ORBITAL_OUTPUT_DIR=/output
+          RUN mkdir -p /output
+          CMD ["python3", "/opt/orbital/runner.py"]
+          DOCKER
 
-      - name: Reconstruct pinned runner package
+          cat > "$RUNNER_TEMP/orbital-docker/runner.py" <<'PY'
+          import csv, hashlib, json, os, re, shutil, subprocess
+          from pathlib import Path
+
+          ROOT = Path("/opt/hypatia")
+          OUT = Path(os.environ.get("ORBITAL_OUTPUT_DIR", "/output"))
+          DURATION = 10
+          STEP_MS = 1000
+          FLOW_BYTES = 250000
+          HYPATIA_SHA = "0ac531c313eba2335f6344b46347140c3a0d4230"
+          BASIC_SIM_SHA = "3b32597c183e1039be7f0bede17d36d354696776"
+
+          def run(cmd, cwd=None, env=None, log=None):
+              print("+ " + " ".join(map(str, cmd)), flush=True)
+              if log:
+                  with Path(log).open("w", encoding="utf-8") as f:
+                      subprocess.run(cmd, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT, check=True)
+              else:
+                  subprocess.run(cmd, cwd=cwd, env=env, check=True)
+
+          def digest(path):
+              h=hashlib.sha256()
+              with open(path,"rb") as f:
+                  for block in iter(lambda:f.read(1024*1024),b""): h.update(block)
+              return h.hexdigest()
+
+          def parse_fstate(path):
+              table={}
+              for line in path.read_text(encoding="utf-8").splitlines():
+                  if not line.strip() or line.lstrip().startswith("#"): continue
+                  v=[int(x.strip()) for x in line.split(",")]
+                  if len(v)!=5: raise RuntimeError("Malformed forwarding entry in "+str(path))
+                  table[(v[0],v[1])]=v[2:]
+              return table
+
+          def walk(table, src_gs, dst_gs, nsat, n_nodes, isls, timestamp):
+              src=nsat+src_gs; dst=nsat+dst_gs; current=src
+              nodes=[current]; kinds=[]; seen={current}
+              for _ in range(n_nodes+1):
+                  if current==dst:
+                      return {"timestamp_ns":timestamp,"status":"REACHABLE","node_path":nodes,"link_types":kinds}
+                  entry=table.get((current,dst))
+                  if entry is None or entry[0]==-1:
+                      return {"timestamp_ns":timestamp,"status":"UNREACHABLE","node_path":nodes,"link_types":kinds}
+                  nxt=entry[0]
+                  if nxt<0 or nxt>=n_nodes or nxt==current:
+                      return {"timestamp_ns":timestamp,"status":"INVALID_ROUTE","node_path":nodes+[nxt],"link_types":kinds}
+                  if current<nsat and nxt<nsat:
+                      pair=tuple(sorted((current,nxt)))
+                      if pair not in isls: return {"timestamp_ns":timestamp,"status":"INVALID_ISL","node_path":nodes+[nxt],"link_types":kinds}
+                      kinds.append("ISL")
+                  elif (current<nsat)!=(nxt<nsat):
+                      kinds.append("GSL")
+                  else:
+                      return {"timestamp_ns":timestamp,"status":"UNSUPPORTED_GS_RELAY","node_path":nodes,"link_types":kinds}
+                  nodes.append(nxt)
+                  if nxt in seen and nxt!=dst:
+                      return {"timestamp_ns":timestamp,"status":"LOOP","node_path":nodes,"link_types":kinds}
+                  seen.add(nxt); current=nxt
+              return {"timestamp_ns":timestamp,"status":"HOP_LIMIT","node_path":nodes,"link_types":kinds}
+
+          def patch_topology(source_path):
+              s=source_path.read_text(encoding="utf-8")
+              if "[ORBITAL] Disabled ISL" in s: return
+              replacements=[
+                ('#include "topology-satellite-network.h"',
+                 '#include <cstdio>\n#include <cstdlib>\n#include "topology-satellite-network.h"'),
+                ('''        int counter = 0;
+                  while (std::getline(fs, line))''',
+                 '''        int counter = 0;
+                  int32_t orbital_fail_sat_a = -1;
+                  int32_t orbital_fail_sat_b = -1;
+                  bool orbital_failure_requested = false;
+                  bool orbital_failure_applied = false;
+                  char orbital_failure_trailing_char = '\\0';
+                  const char* orbital_failure_spec = std::getenv("ORBITAL_FAILURE_ISL");
+                  if (orbital_failure_spec != nullptr && orbital_failure_spec[0] != '\\0') {
+                      if (std::sscanf(orbital_failure_spec, "%d-%d%c", &orbital_fail_sat_a, &orbital_fail_sat_b, &orbital_failure_trailing_char) != 2 ||
+                          orbital_fail_sat_a < 0 || orbital_fail_sat_b < 0 || orbital_fail_sat_a == orbital_fail_sat_b) {
+                          throw std::runtime_error("Invalid ORBITAL_FAILURE_ISL; expected SATELLITE_ID-SATELLITE_ID");
+                      }
+                      orbital_failure_requested = true;
+                  }
+                  while (std::getline(fs, line))'''),
+                ('''            m_ipv4_helper.Assign(netDevices);
+                      m_ipv4_helper.NewNetwork();''',
+                 '''            m_ipv4_helper.Assign(netDevices);
+                      m_ipv4_helper.NewNetwork();
+
+                      // ORBITAL controlled fault: both IPv4 interfaces of one ISL are disabled.
+                      if (orbital_failure_requested &&
+                          ((sat0_id == orbital_fail_sat_a && sat1_id == orbital_fail_sat_b) ||
+                           (sat0_id == orbital_fail_sat_b && sat1_id == orbital_fail_sat_a))) {
+                          Ptr<Ipv4> ipv4_sat0 = m_satelliteNodes.Get(sat0_id)->GetObject<Ipv4>();
+                          Ptr<Ipv4> ipv4_sat1 = m_satelliteNodes.Get(sat1_id)->GetObject<Ipv4>();
+                          int32_t interface_sat0 = ipv4_sat0->GetInterfaceForDevice(netDevices.Get(0));
+                          int32_t interface_sat1 = ipv4_sat1->GetInterfaceForDevice(netDevices.Get(1));
+                          if (interface_sat0 < 0 || interface_sat1 < 0)
+                              throw std::runtime_error("ORBITAL could not resolve both selected ISL interfaces");
+                          ipv4_sat0->SetDown(static_cast<uint32_t>(interface_sat0));
+                          ipv4_sat1->SetDown(static_cast<uint32_t>(interface_sat1));
+                          orbital_failure_applied = true;
+                          std::cout << "[ORBITAL] Disabled ISL " << sat0_id << "-" << sat1_id
+                                    << " (IPv4 interfaces " << interface_sat0 << ", " << interface_sat1 << ")" << std::endl;
+                      }'''),
+                ('''        fs.close();
+
+                  // Completed
+                  std::cout << "    >> Created " << std::to_string(counter) << " ISL(s)" << std::endl;''',
+                 '''        fs.close();
+                  if (orbital_failure_requested && !orbital_failure_applied)
+                      throw std::runtime_error("ORBITAL_FAILURE_ISL did not match any ISL in isls.txt");
+
+                  // Completed
+                  std::cout << "    >> Created " << std::to_string(counter) << " ISL(s)" << std::endl;''')
+              ]
+              for old,new in replacements:
+                  if s.count(old)!=1: raise RuntimeError("Expected unique Hypatia source patch anchor: "+repr(old[:70]))
+                  s=s.replace(old,new,1)
+              backup=source_path.with_suffix(source_path.suffix+".orbital-unpatched")
+              backup.write_text(source_path.read_text(encoding="utf-8"),encoding="utf-8")
+              source_path.write_text(s,encoding="utf-8")
+
+          def main():
+              OUT.mkdir(parents=True,exist_ok=True)
+              commit=subprocess.check_output(["git","-C",str(ROOT),"rev-parse","HEAD"],text=True).strip()
+              basic=ROOT/"ns3-sat-sim/simulator/contrib/basic-sim"
+              subcommit=subprocess.check_output(["git","-C",str(basic),"rev-parse","HEAD"],text=True).strip()
+              if commit!=HYPATIA_SHA or subcommit!=BASIC_SIM_SHA:
+                  raise RuntimeError("Pinned source revision mismatch")
+              state=ROOT/"paper/satellite_networks_state"
+              run(["python3","main_starlink_550.py",str(DURATION),str(STEP_MS),"isls_plus_grid",
+                   "ground_stations_top_100","algorithm_free_one_only_over_isls","1"],cwd=state)
+              name="starlink_550_isls_plus_grid_ground_stations_top_100_algorithm_free_one_only_over_isls"
+              data=state/"gen_data"/name
+              dyn_name=f"dynamic_state_{STEP_MS}ms_for_{DURATION}s"
+              dyn=data/dyn_name
+              if not dyn.is_dir():
+                  found=[p.name for p in data.glob("dynamic_state_*") if p.is_dir()]
+                  raise RuntimeError("Expected dynamic state directory missing; found "+repr(found))
+              tles=(data/"tles.txt").read_text(encoding="utf-8").splitlines()
+              nsat=int(tles[0].split()[0])*int(tles[0].split()[1])
+              gs_lines=(data/"ground_stations.txt").read_text(encoding="utf-8").splitlines()
+              ngs=len(gs_lines); n_nodes=nsat+ngs
+              isls=set()
+              for line in (data/"isls.txt").read_text(encoding="utf-8").splitlines():
+                  a,b=map(int,line.split()); isls.add(tuple(sorted((a,b))))
+              ffiles=[]
+              for p in dyn.glob("fstate_*.txt"):
+                  m=re.fullmatch(r"fstate_(\d+)\.txt",p.name)
+                  if m: ffiles.append((int(m.group(1)),p))
+              ffiles.sort()
+              if not ffiles: raise RuntimeError("No fstate snapshots generated")
+              first=parse_fstate(ffiles[0][1])
+              pairs=[]
+              for a in range(ngs):
+                  for b in range(ngs):
+                      if a==b: continue
+                      route=walk(first,a,b,nsat,n_nodes,isls,ffiles[0][0])
+                      if route["status"]=="REACHABLE" and "ISL" in route["link_types"]:
+                          pairs.append((len(route["link_types"]),a,b,route))
+              if not pairs: raise RuntimeError("No reachable ground-station pair with an ISL route")
+              _,src_gs,dst_gs,initial=min(pairs,key=lambda x:(x[0],x[1],x[2]))
+              snapshots=[]
+              for ts,p in ffiles:
+                  r=walk(parse_fstate(p),src_gs,dst_gs,nsat,n_nodes,isls,ts)
+                  r["file"]=p.name; snapshots.append(r)
+              first_edges=set()
+              for i,k in enumerate(initial["link_types"]):
+                  if k=="ISL":
+                      a,b=initial["node_path"][i:i+2]; first_edges.add(tuple(sorted((a,b))))
+              counts={}
+              reachable=0
+              for r in snapshots:
+                  if r["status"]!="REACHABLE": continue
+                  reachable+=1
+                  for i,k in enumerate(r["link_types"]):
+                      if k=="ISL":
+                          pair=tuple(sorted(r["node_path"][i:i+2]))
+                          if pair in first_edges: counts[pair]=counts.get(pair,0)+1
+              if not counts: raise RuntimeError("No initial-route ISL used in forwarding snapshots")
+              failure=min(counts,key=lambda pair:(-counts[pair],pair))
+              (OUT/"hypatia_route_audit.json").write_text(json.dumps({
+                  "source":"Pinned upstream Hypatia satgenpy generated forwarding snapshots",
+                  "hypatia_commit":commit,"basic_sim_commit":subcommit,
+                  "num_satellites":nsat,"num_ground_stations":ngs,"isls":len(isls),
+                  "source_ground_station_id":src_gs,"destination_ground_station_id":dst_gs,
+                  "source_node_id":nsat+src_gs,"destination_node_id":nsat+dst_gs,
+                  "snapshots":snapshots,"selected_controlled_failure_isl":list(failure),
+                  "selected_failure_route_snapshot_count":counts[failure],
+                  "baseline_reachable_snapshot_count":reachable,
+                  "note":"Precomputed forwarding state is audited; no event-driven route recomputation is claimed."
+              },indent=2,sort_keys=True)+"\n",encoding="utf-8")
+              (OUT/"selected_failure_isl.txt").write_text(f"{failure[0]}-{failure[1]}\n",encoding="utf-8")
+              source=ROOT/"ns3-sat-sim/simulator/contrib/satellite-network/model/topology-satellite-network.cc"
+              patch_topology(source)
+              sim=ROOT/"ns3-sat-sim/simulator"
+              run(["./waf","build"],cwd=sim,log=OUT/"ns3_incremental_build.log")
+              source_node=nsat+src_gs; dest_node=nsat+dst_gs
+              for label in ("orbital_baseline","orbital_isl_outage"):
+                  rd=ROOT/"paper/ns3_experiments/a_b/runs"/label
+                  if rd.exists(): shutil.rmtree(rd)
+                  (rd/"logs_ns3").mkdir(parents=True)
+                  (rd/"config_ns3.properties").write_text(f"""simulation_end_time_ns={DURATION*1000000000}
+          simulation_seed=123456789
+          satellite_network_dir="../../../../satellite_networks_state/gen_data/{name}"
+          satellite_network_routes_dir="../../../../satellite_networks_state/gen_data/{name}/{dyn_name}"
+          dynamic_state_update_interval_ns={STEP_MS*1000000}
+          isl_data_rate_megabit_per_s=10.0
+          gsl_data_rate_megabit_per_s=10.0
+          isl_max_queue_size_pkts=100
+          gsl_max_queue_size_pkts=100
+          enable_isl_utilization_tracking=true
+          isl_utilization_tracking_interval_ns=1000000000
+          tcp_socket_type=TcpNewReno
+          enable_tcp_flow_scheduler=true
+          tcp_flow_schedule_filename="schedule.csv"
+          tcp_flow_enable_logging_for_tcp_flow_ids=set(0)
+          """.replace("\n          ","\n"),encoding="utf-8")
+                  (rd/"schedule.csv").write_text(f"0,{source_node},{dest_node},{FLOW_BYTES},0,,\n",encoding="utf-8")
+              def run_case(label,fault=None):
+                  env=os.environ.copy(); env.pop("ORBITAL_FAILURE_ISL",None)
+                  if fault: env["ORBITAL_FAILURE_ISL"]=f"{fault[0]}-{fault[1]}"
+                  rel=f"../../paper/ns3_experiments/a_b/runs/{label}"
+                  log=OUT/(label+"_console.log")
+                  run(["./waf",f"--run=main_satnet --run_dir='{rel}'"],cwd=sim,env=env,log=log)
+                  if fault and f"[ORBITAL] Disabled ISL {fault[0]}-{fault[1]}" not in log.read_text(encoding="utf-8",errors="replace") and f"[ORBITAL] Disabled ISL {fault[1]}-{fault[0]}" not in log.read_text(encoding="utf-8",errors="replace"):
+                      raise RuntimeError("ns-3 console did not confirm the selected ISL outage")
+                  logs=ROOT/"paper/ns3_experiments/a_b/runs"/label/"logs_ns3"
+                  for fn in ("tcp_flows.csv","isl_utilization.csv"):
+                      if not (logs/fn).is_file(): raise RuntimeError("Missing native ns-3 output "+fn)
+                  target=OUT/("baseline" if not fault else "isl_outage")/"logs_ns3"
+                  target.parent.mkdir(parents=True,exist_ok=True); shutil.copytree(logs,target)
+                  row=next(csv.reader((logs/"tcp_flows.csv").open(newline="",encoding="utf-8")))
+                  if len(row)!=10: raise RuntimeError("Unexpected genuine ns-3 tcp_flows.csv schema: "+repr(row))
+                  size=int(row[3]); acked=int(row[7])
+                  util=[]
+                  with (logs/"isl_utilization.csv").open(newline="",encoding="utf-8") as f:
+                      for u in csv.reader(f):
+                          if len(u)==5: util.append(float(u[4]))
+                  return {"tcp_flow_id":int(row[0]),"from_node":int(row[1]),"to_node":int(row[2]),
+                          "size_byte":size,"acked_byte":acked,"finished_raw":row[8],
+                          "delivery_ratio":acked/size if size else 0,"duration_ns":int(row[6]),
+                          "isl_utilization_rows":len(util),"mean_isl_utilization_fraction":sum(util)/len(util) if util else None,
+                          "tcp_flows_csv_sha256":digest(logs/"tcp_flows.csv"),
+                          "isl_utilization_csv_sha256":digest(logs/"isl_utilization.csv")}
+              baseline=run_case("orbital_baseline")
+              outage=run_case("orbital_isl_outage",failure)
+              def files_hash(directory):
+                  return {str(p.relative_to(directory)):digest(p) for p in sorted(directory.rglob("*")) if p.is_file()}
+              comparison={
+                  "execution":"REAL_UPSTREAM_HYPATIA_NS3_RUN","hypatia_commit":commit,
+                  "basic_sim_commit":subcommit,"ns3_version":"3.31","simulation_seed":123456789,
+                  "simulation_duration_s":DURATION,"state_step_ms":STEP_MS,
+                  "source_ground_station_id":src_gs,"destination_ground_station_id":dst_gs,
+                  "source_ns3_node_id":source_node,"destination_ns3_node_id":dest_node,
+                  "controlled_failure_isl":list(failure),
+                  "failure_route_snapshot_usage_count":counts[failure],
+                  "fault_model":"Both IPv4 interfaces for the selected real ISL are marked down during topology construction.",
+                  "routing_limitation":"Forwarding tables are precomputed snapshots; no event-driven routing convergence is modeled.",
+                  "baseline":baseline,"isl_outage":outage,
+                  "delivery_ratio_delta_outage_minus_baseline":round(outage["delivery_ratio"]-baseline["delivery_ratio"],9),
+                  "interpretation":"BASELINE_COMPLETED_OUTAGE_IMPACT_OBSERVED" if baseline["finished_raw"]=="YES" and outage["delivery_ratio"]<baseline["delivery_ratio"] else "BASELINE_COMPLETED_NO_DELIVERY_IMPACT_OBSERVED" if baseline["finished_raw"]=="YES" else "BASELINE_INCOMPLETE_NONCONCLUSIVE",
+                  "console_log_sha256":{p.name:digest(p) for p in OUT.glob("*_console.log")}
+              }
+              (OUT/"paired_experiment_comparison.json").write_text(json.dumps(comparison,indent=2,sort_keys=True)+"\n",encoding="utf-8")
+              manifest={"status":"EXECUTED","hypatia_commit":commit,"basic_sim_commit":subcommit,
+                        "ns3_version":"3.31","run_directories":["orbital_baseline","orbital_isl_outage"],
+                        "controlled_failure_isl":list(failure),"fault_injection_confirmed":True,
+                        "raw_output_hashes":files_hash(OUT)}
+              (OUT/"EXECUTION_MANIFEST.json").write_text(json.dumps(manifest,indent=2,sort_keys=True)+"\n",encoding="utf-8")
+              print("Native Hypatia/ns-3 paired experiment completed.")
+              print(json.dumps(comparison,indent=2,sort_keys=True))
+
+          if __name__=="__main__": main()
+          PY
+
+      - name: Build pinned Hypatia and ns-3.31 image and run paired experiment
         shell: bash
         run: |
-          base64 --decode orbital_native_runner/runner_bundle.b64 > "$RUNNER_TEMP/orbital-runner.zip"
-          unzip -t "$RUNNER_TEMP/orbital-runner.zip"
-          unzip -q "$RUNNER_TEMP/orbital-runner.zip" -d "$RUNNER_TEMP/orbital"
-
-      - name: Build and execute native Hypatia + ns-3.31 paired experiment
-        shell: bash
-        run: |
-          set +e
-          docker build --platform=linux/amd64 \
-            -f "$RUNNER_TEMP/orbital/real_hypatia_ns3/Dockerfile" \
-            -t orbital-hypatia-ns331:ci \
-            "$RUNNER_TEMP/orbital" 2>&1 | tee "$RUNNER_TEMP/orbital-results/docker-build.log"
-          build_rc=${PIPESTATUS[0]}
-          echo "docker_build_exit_code=$build_rc" > "$RUNNER_TEMP/orbital-results/CI_STATUS.txt"
-          if [ "$build_rc" -ne 0 ]; then
-            echo "Native simulator image build failed; see docker-build.log." >> "$RUNNER_TEMP/orbital-results/CI_STATUS.txt"
-            exit "$build_rc"
-          fi
-
+          set -o pipefail
+          docker build --platform=linux/amd64 --progress=plain \
+            -t orbital-hypatia-ns331:ci "$RUNNER_TEMP/orbital-docker" \
+            2>&1 | tee "$RUNNER_TEMP/orbital-results/docker-build.log"
           docker run --rm --platform=linux/amd64 \
-            -v "$RUNNER_TEMP/orbital-results/experiment:/output" \
-            orbital-hypatia-ns331:ci 2>&1 | tee "$RUNNER_TEMP/orbital-results/native-run.log"
-          run_rc=${PIPESTATUS[0]}
-          echo "native_run_exit_code=$run_rc" >> "$RUNNER_TEMP/orbital-results/CI_STATUS.txt"
-          if [ "$run_rc" -ne 0 ]; then
-            echo "Native Hypatia/ns-3 run failed; inspect native-run.log and the build log." >> "$RUNNER_TEMP/orbital-results/CI_STATUS.txt"
-            exit "$run_rc"
-          fi
-          echo "Native paired experiment completed." >> "$RUNNER_TEMP/orbital-results/CI_STATUS.txt"
+            -v "$RUNNER_TEMP/orbital-results:/output" orbital-hypatia-ns331:ci \
+            2>&1 | tee "$RUNNER_TEMP/orbital-results/native-run.log"
 
       - name: Capture runner environment
         if: always()
@@ -64,7 +348,6 @@ jobs:
             docker --version || true
             docker info 2>/dev/null | sed -n '1,25p' || true
             git rev-parse HEAD
-            git status --short
           } > "$RUNNER_TEMP/orbital-results/runner-environment.txt"
 
       - name: Upload native run evidence and diagnostics
