@@ -327,6 +327,7 @@ jobs:
 
           if __name__=="__main__": main()
           PY
+          python3 -m py_compile "$RUNNER_TEMP/orbital-docker/runner.py"
 
       - name: Build pinned Hypatia and ns-3.31 image and run paired experiment
         shell: bash
