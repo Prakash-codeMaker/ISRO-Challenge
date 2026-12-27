@@ -117,7 +117,7 @@ jobs:
               if "[ORBITAL] Disabled ISL" in s: return
               replacements=[
                 ('#include "topology-satellite-network.h"',
-                 '#include <cstdio>\n#include <cstdlib>\n#include "topology-satellite-network.h"'),
+                 '#include <cstdio>\n#include <cstdlib>\n#include "ns3/error-model.h"\n#include "topology-satellite-network.h"'),
                 ('''        int counter = 0;
                   while (std::getline(fs, line)) {''',
                  '''        int counter = 0;
@@ -140,21 +140,25 @@ jobs:
                  '''            m_ipv4_helper.Assign(netDevices);
                       m_ipv4_helper.NewNetwork();
 
-                      // ORBITAL controlled fault: both IPv4 interfaces of one ISL are disabled.
+                      // ORBITAL controlled fault: deterministic bidirectional packet blackhole at both ISL receivers.
                       if (orbital_failure_requested &&
                           ((sat0_id == orbital_fail_sat_a && sat1_id == orbital_fail_sat_b) ||
                            (sat0_id == orbital_fail_sat_b && sat1_id == orbital_fail_sat_a))) {
-                          Ptr<Ipv4> ipv4_sat0 = m_satelliteNodes.Get(sat0_id)->GetObject<Ipv4>();
-                          Ptr<Ipv4> ipv4_sat1 = m_satelliteNodes.Get(sat1_id)->GetObject<Ipv4>();
-                          int32_t interface_sat0 = ipv4_sat0->GetInterfaceForDevice(netDevices.Get(0));
-                          int32_t interface_sat1 = ipv4_sat1->GetInterfaceForDevice(netDevices.Get(1));
-                          if (interface_sat0 < 0 || interface_sat1 < 0)
-                              throw std::runtime_error("ORBITAL could not resolve both selected ISL interfaces");
-                          ipv4_sat0->SetDown(static_cast<uint32_t>(interface_sat0));
-                          ipv4_sat1->SetDown(static_cast<uint32_t>(interface_sat1));
+                          Ptr<PointToPointLaserNetDevice> fault_dev0 = netDevices.Get(0)->GetObject<PointToPointLaserNetDevice>();
+                          Ptr<PointToPointLaserNetDevice> fault_dev1 = netDevices.Get(1)->GetObject<PointToPointLaserNetDevice>();
+                          if (fault_dev0 == 0 || fault_dev1 == 0)
+                              throw std::runtime_error("ORBITAL could not resolve both ISL laser devices");
+                          Ptr<RateErrorModel> fault_error0 = CreateObject<RateErrorModel>();
+                          Ptr<RateErrorModel> fault_error1 = CreateObject<RateErrorModel>();
+                          fault_error0->SetUnit(RateErrorModel::ERROR_UNIT_PACKET);
+                          fault_error1->SetUnit(RateErrorModel::ERROR_UNIT_PACKET);
+                          fault_error0->SetRate(1.0);
+                          fault_error1->SetRate(1.0);
+                          fault_dev0->SetReceiveErrorModel(fault_error0);
+                          fault_dev1->SetReceiveErrorModel(fault_error1);
                           orbital_failure_applied = true;
-                          std::cout << "[ORBITAL] Disabled ISL " << sat0_id << "-" << sat1_id
-                                    << " (IPv4 interfaces " << interface_sat0 << ", " << interface_sat1 << ")" << std::endl;
+                          std::cout << "[ORBITAL] Blackholed ISL " << sat0_id << "-" << sat1_id
+                                    << " (bidirectional receive packet error rate 1.0)" << std::endl;
                       }'''),
                 ('''        fs.close();
 
@@ -319,7 +323,7 @@ jobs:
               (OUT/"paired_experiment_comparison.json").write_text(json.dumps(comparison,indent=2,sort_keys=True)+"\n",encoding="utf-8")
               manifest={"status":"EXECUTED","hypatia_commit":commit,"basic_sim_commit":subcommit,
                         "ns3_version":"3.31","run_directories":["orbital_baseline","orbital_isl_outage"],
-                        "controlled_failure_isl":list(failure),"fault_injection_confirmed":True,
+                        "controlled_failure_isl":list(failure),"fault_injection_confirmed":True,"fault_model":"Bidirectional 100% receive packet loss on the two actual PointToPointLaserNetDevice endpoints for the selected ISL.",
                         "raw_output_hashes":files_hash(OUT)}
               (OUT/"EXECUTION_MANIFEST.json").write_text(json.dumps(manifest,indent=2,sort_keys=True)+"\n",encoding="utf-8")
               print("Native Hypatia/ns-3 paired experiment completed.")
