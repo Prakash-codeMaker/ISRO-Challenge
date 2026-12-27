@@ -26,7 +26,8 @@ jobs:
           ARG DEBIAN_FRONTEND=noninteractive
           ARG HYPATIA_COMMIT=0ac531c313eba2335f6344b46347140c3a0d4230
           ARG BASIC_SIM_COMMIT=3b32597c183e1039be7f0bede17d36d354696776
-          RUN apt-get update && apt-get install -y --no-install-recommends \
+          RUN apt-get update || (sed -i 's|archive.ubuntu.com|old-releases.ubuntu.com|g; s|security.ubuntu.com|old-releases.ubuntu.com|g' /etc/apt/sources.list && apt-get update) \
+              && apt-get install -y --no-install-recommends \
               build-essential gcc g++ make cmake git wget ca-certificates unzip zip \
               python3 python3-pip python3-setuptools python3-wheel python3-dev \
               libproj-dev proj-data proj-bin libgeos-dev \
