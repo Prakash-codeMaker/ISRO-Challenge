@@ -118,7 +118,7 @@ jobs:
                 ('#include "topology-satellite-network.h"',
                  '#include <cstdio>\n#include <cstdlib>\n#include "topology-satellite-network.h"'),
                 ('''        int counter = 0;
-                  while (std::getline(fs, line))''',
+                  while (std::getline(fs, line)) {''',
                  '''        int counter = 0;
                   int32_t orbital_fail_sat_a = -1;
                   int32_t orbital_fail_sat_b = -1;
@@ -133,7 +133,7 @@ jobs:
                       }
                       orbital_failure_requested = true;
                   }
-                  while (std::getline(fs, line))'''),
+                  while (std::getline(fs, line)) {'''),
                 ('''            m_ipv4_helper.Assign(netDevices);
                       m_ipv4_helper.NewNetwork();''',
                  '''            m_ipv4_helper.Assign(netDevices);
